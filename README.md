@@ -14,15 +14,18 @@ Vermeer model checkpoints can be downloaded from HuggingFace:
 
 | Model | Params | Checkpoint |
 | --- | --- | --- |
-| `vermeer_B` | 112M | [vermeer_B.ckpt](https://huggingface.co/microsoft/vermeer-B/blob/main/vermeer_B.ckpt) |
-| `vermeer_L` | 344M | [vermeer_L.ckpt](https://huggingface.co/microsoft/vermeer-L/blob/main/vermeer_L.ckpt) |
-| `vermeer_L_ap` | 344M | [vermeer_L_AP.ckpt](https://huggingface.co/microsoft/vermeer-L-AP/blob/main/vermeer_L_AP.ckpt) |
-| `vermeer_XL` | 777M | [vermeer_XL.ckpt](https://huggingface.co/microsoft/vermeer-XL/blob/main/vermeer_XL.ckpt) |
-| `vermeer_XL_CA` | 777M | [vermeer_XL_CA.ckpt](https://huggingface.co/microsoft/vermeer-XL-CA/blob/main/vermeer_XL_CA.ckpt) |
+| `vermeer_B` | 112M | [microsoft/vermeer-B](https://huggingface.co/microsoft/vermeer-B/tree/main) |
+| `vermeer_L` | 344M | [microsoft/vermeer-L](https://huggingface.co/microsoft/vermeer-L/tree/main) |
+| `vermeer_L_CA` | 344M | [microsoft/vermeer-L-CA](https://huggingface.co/microsoft/vermeer-L-CA/tree/main) |
+| `vermeer_L_AP` | 344M | [microsoft/vermeer-L-AP](https://huggingface.co/microsoft/vermeer-L-AP/tree/main) |
+| `vermeer_L_esm6B_multiscale` | 345M | [microsoft/vermeer-L-esm6B-multiscale](https://huggingface.co/microsoft/vermeer-L-esm6B-multiscale/tree/main) |
+| `vermeer_XL` | 777M | [microsoft/vermeer-XL](https://huggingface.co/microsoft/vermeer-XL/tree/main) |
+
+`vermeer_L_esm6B_multiscale` is conditioned on ESM-C 6B embeddings and is trained on images at multiple scales, including single-cell crops. All other checkpoints use ESM-C 600M and are trained on full fields-of-view. Model details can be found in the corresponding vermeer_config.json file for each checkpoint on HuggingFace. 
 
 The pretrained tokenizer can be downloaded from the LlamaGen HuggingFace: [vq_ds16_c2i.pt](https://huggingface.co/FoundationVision/LlamaGen/resolve/main/vq_ds16_c2i.pt)
 
-Scripts for preparing the dataset load ESMC-600M through the `esmc` package, which automatically downloads the weights if they are not already cached. The weights can also be downloaded manually from Biohub HuggingFace: [esmc-600m.safetensors](https://huggingface.co/biohub/ESMC-600M/blob/main/model.safetensors)
+Scripts for preparing the dataset load ESM-C 600M through the `esm` package and ESM-C 6B through HuggingFace `transformers` (`biohub/ESMC-6B`). Weights are automatically downloaded if they are not already cached. The weights can also be downloaded manually from Biohub HuggingFace: [ESMC-600M](https://huggingface.co/biohub/ESMC-600M/tree/main), [ESMC-6B](https://huggingface.co/biohub/ESMC-6B/tree/main)
 
 ## Installation
 
