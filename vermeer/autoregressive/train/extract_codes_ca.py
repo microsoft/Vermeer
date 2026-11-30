@@ -14,6 +14,14 @@ code_path/ca{args.image_size}_labels/train/img1.npy
 code_path/ca{args.image_size}_codes/val/img1.npy
 code_path/ca{args.image_size}_labels/val/img1.npy
 
+With --dedup-labels the labels are instead written once per protein:
+code_path/ca{args.image_size}_labels_by_uid/train/{key}.npy
+where {key} is the UniProt id (--label-key uniprot, default) or the construct id
+(--label-key construct, for the TF isoform screen). An ESM label depends only on
+the protein, so this stores ~6.4x fewer files on the HPA train split; see
+dataset/label_layout.py. Training and eval read whichever tree exists, preferring
+the by-uid one.
+
 Input: CA images with shape [H, W, 3, N_channels] stored as .npy files
 Output: Token sequences with SOC/EOC markers for each channel
 """
@@ -32,6 +40,7 @@ import h5py
 
 from utils.distributed import init_distributed_mode
 from dataset.augmentation import center_crop_arr
+from dataset.label_layout import label_key_fn, labels_by_uid_dir, write_label_key
 from tokenizer.tokenizer_image.vq_model import VQ_models
 
 from tqdm import tqdm
@@ -231,7 +240,10 @@ def main(args):
     if args.debug or rank == 0:
         os.makedirs(args.code_path, exist_ok=True)
         os.makedirs(os.path.join(args.code_path, f'ca{args.image_size}_codes'), exist_ok=True)
-        os.makedirs(os.path.join(args.code_path, f'ca{args.image_size}_labels'), exist_ok=True)
+        if args.dedup_labels:
+            write_label_key(labels_by_uid_dir(args.code_path, args.image_size), args.label_key)
+        else:
+            os.makedirs(os.path.join(args.code_path, f'ca{args.image_size}_labels'), exist_ok=True)
 
     # Create and load VQ model
     vq_model = VQ_models[args.vq_model](
@@ -270,6 +282,11 @@ def main(args):
         pin_memory=True,
         drop_last=False
     )
+
+    key_of = label_key_fn(args.label_key)
+    # (split, key) pairs whose by-uid label this rank has already written.
+    written_label_keys = set()
+    save_tag = f'{rank}_{os.getpid()}'
 
     total = 0
     for channel_images_batch, file_idxs, rel_paths in tqdm(loader):
@@ -365,15 +382,31 @@ def main(args):
                 raise ValueError(f"Label type {args.label_type} not found in {args.label_file}")
         else: # Save -1 as label for unconditional case
             label = np.array([-1])
-        save_path_label = Path(args.code_path) / f'ca{args.image_size}_labels' / new_rel_path
-        # Ensure .npy extension
-        save_path_label = save_path_label.with_suffix('.npy')
-        save_path_label.parent.mkdir(parents=True, exist_ok=True)
-        
-        np.save(
-            save_path_label,
-            label
-        )
+        if args.dedup_labels:
+            # Store each protein's label once rather than once per image.
+            # Duplicates are skipped entirely. Two DDP ranks can still both hold
+            # the first image of a protein, so write to a rank-unique temp file and
+            # rename: the arrays are identical, so whichever rename lands last wins
+            # harmlessly, whereas two np.save calls on one path could interleave.
+            label_key = (split, key_of(filename))
+            if label_key not in written_label_keys:
+                written_label_keys.add(label_key)
+                save_path_label = (Path(labels_by_uid_dir(args.code_path, args.image_size))
+                                   / split / f'{label_key[1]}.npy')
+                save_path_label.parent.mkdir(parents=True, exist_ok=True)
+                tmp = save_path_label.with_name(f'.{save_path_label.stem}.tmp.{save_tag}.npy')
+                np.save(tmp, label)
+                os.replace(tmp, save_path_label)
+        else:
+            save_path_label = Path(args.code_path) / f'ca{args.image_size}_labels' / new_rel_path
+            # Ensure .npy extension
+            save_path_label = save_path_label.with_suffix('.npy')
+            save_path_label.parent.mkdir(parents=True, exist_ok=True)
+
+            np.save(
+                save_path_label,
+                label
+            )
         
         if not args.debug:
             total += dist.get_world_size()
@@ -416,6 +449,18 @@ if __name__ == "__main__":
                     help="Type of label, choices are ['localization_onehot', 'esm_embed_full', 'esm_embed_mean_pool]")
     parser.add_argument("--label-file", type=str,
                     help="Path to h5 file containing labels, must be a h5 file with label-type as a key")
+    parser.add_argument("--dedup-labels", action='store_true',
+                    help="Write one label per protein to ca{size}_labels_by_uid/ instead of one "
+                         "per image to ca{size}_labels/. Labels are identical across images of "
+                         "the same protein; deduping shrinks the esm_embed_full train labels "
+                         "~6.4x so they fit in page cache instead of being re-read from NFS "
+                         "every training step.")
+    parser.add_argument("--label-key", type=str, default='uniprot', choices=['uniprot', 'construct'],
+                    help="With --dedup-labels: what identifies the protein a label belongs to. "
+                         "'uniprot' (default) is the first filename token, correct for HPA. "
+                         "'construct' strips a trailing _cell_<n> and is required for the TF "
+                         "isoform screen, where one gene has many isoforms with distinct "
+                         "embeddings. Recorded in the tree so training reads it back.")
     args = parser.parse_args()
     main(args)
 

@@ -11,6 +11,8 @@ import copy
 import os
 import numpy as np
 from pathlib import Path
+
+from dataset.label_layout import is_by_uid_dir, label_key_fn, read_label_key
 # torch._inductor.config.coordinate_descent_tuning = True
 # torch._inductor.config.triton.unique_kernel_names = True
 # torch._inductor.config.fx_graph_cache = True # Experimental feature to reduce compilation times, will be on by default in future
@@ -557,9 +559,16 @@ def load_validation_codes(
     """
     Load pre-tokenized validation codes and labels from .npy files.
     
+    Accepts either label layout. A per-image tree (ca{size}_labels/{split}) is paired
+    with the codes positionally over the two sorted listings, as before. A deduplicated
+    by-uid tree (ca{size}_labels_by_uid/{split}, holding one label per protein) is
+    instead looked up per code file by the key the tree records -- positional pairing
+    would be meaningless there, since there are ~200x fewer label files than codes.
+    Use dataset.protein_vocab.resolve_label_dir to pick the directory.
+
     Args:
         code_dir: Path to directory containing code .npy files
-        label_dir: Path to directory containing label .npy files  
+        label_dir: Path to directory containing label .npy files
         num_samples: Number of samples to load (None for all)
         aug_idx: Augmentation index to select (0 for first augmentation)
         
@@ -569,17 +578,57 @@ def load_validation_codes(
         filenames: List of filenames (without extension)
     """
     code_files = sorted([f for f in os.listdir(code_dir) if f.endswith('.npy')])
-    label_files = sorted([f for f in os.listdir(label_dir) if f.endswith('.npy')])
+    by_uid = is_by_uid_dir(label_dir)
+    if by_uid:
+        key_of = label_key_fn(read_label_key(os.path.dirname(os.path.normpath(label_dir))))
+        label_files = None
+    else:
+        label_files = sorted([f for f in os.listdir(label_dir) if f.endswith('.npy')])
     
     if num_samples is not None:
         code_files = code_files[:num_samples]
-        label_files = label_files[:num_samples]
+        if label_files is not None:
+            label_files = label_files[:num_samples]
     
     codes = []
     labels = []
     filenames = []
     
-    for code_file, label_file in zip(code_files, label_files):
+    if label_files is None:
+        label_paths = [os.path.join(label_dir, f'{key_of(f)}.npy') for f in code_files]
+    else:
+        # A per-image tree names each label after its image, so pair by name and
+        # fall back to the historical positional pairing only for a code file the
+        # label tree does not name. Positional pairing is silently wrong whenever
+        # the two listings differ in length or membership.
+        available = set(label_files)
+        label_paths = [os.path.join(label_dir,
+                                    f if f in available
+                                    else label_files[min(i, len(label_files) - 1)])
+                       for i, f in enumerate(code_files)]
+
+    # Many code files share a label path -- that is the entire point of the by-uid
+    # layout (61,802 TF-isoform val images over 344 constructs), and the per-image
+    # fallback above can also repeat a path. Loading each one once and handing out
+    # the same array keeps an esm_embed_full val split in memory: 344 x ~2 MB is
+    # 0.7 GB, whereas one np.load per image is ~86 GB and OOM-kills the job.
+    # Callers treat these arrays as read-only (pad_and_batch_esm_embeddings and
+    # np.stack both copy into fresh buffers), so sharing is safe.
+    # Keyed on the resolved target, not the given path: the shuffled-ESM baseline
+    # materializes its shadow val_dir as one symlink per image pointing at a much
+    # smaller set of real label files, so path-keyed caching would miss the sharing
+    # entirely.
+    label_cache: dict = {}
+
+    def load_label(path):
+        key = os.path.realpath(path)
+        arr = label_cache.get(key)
+        if arr is None:
+            arr = np.load(path)
+            label_cache[key] = arr
+        return arr
+
+    for code_file, label_path in zip(code_files, label_paths):
         # Load code: shape (num_aug, seq_len) or (seq_len,)
         code = np.load(os.path.join(code_dir, code_file))
         if len(code.shape) > 1 and code.shape[0] > 1:
@@ -588,7 +637,7 @@ def load_validation_codes(
             code = code[0]
         
         # Load label
-        label = np.load(os.path.join(label_dir, label_file))
+        label = load_label(label_path)
         
         codes.append(code)
         labels.append(label)
@@ -636,6 +685,10 @@ def sample_with_prefix(
 ) -> Tuple[List[torch.Tensor], List[torch.Tensor], List[str]]:
     """
     Main function to sample from GPT-CA model using prefix conditioning.
+
+    Note: pairs codes and labels positionally, so `label_dir` must be a per-image
+    tree (ca{size}_labels/{split}), not a by-uid one. The eval scripts use
+    load_validation_codes, which handles both layouts.
     
     Loads validation codes, extracts prefix channels, and generates remaining channels.
     

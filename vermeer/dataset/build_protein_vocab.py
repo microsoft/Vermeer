@@ -29,6 +29,10 @@ from dataset.protein_vocab import (
     UNIPROT_TO_INDEX_FILE,
     TRAIN_IDS_FILE,
     TRAIN_ESM_FILE,
+    is_by_uid_dir,
+    label_filename_for,
+    label_key_fn,
+    resolve_label_dir,
 )
 
 
@@ -44,7 +48,10 @@ def main():
     args = parser.parse_args()
 
     codes_dir = os.path.join(args.code_path, f'ca{args.image_size}_codes', args.split)
-    labels_dir = os.path.join(args.code_path, f'ca{args.image_size}_labels', args.split)
+    # Prefers the deduplicated by-uid label tree (one file per protein) when it exists.
+    labels_dir, label_key = resolve_label_dir(args.code_path, args.image_size, args.split)
+    by_uid = is_by_uid_dir(labels_dir)
+    key_of = label_key_fn(label_key)
     assert os.path.isdir(codes_dir), f'Missing codes dir: {codes_dir}'
     assert os.path.isdir(labels_dir), f'Missing labels dir: {labels_dir}'
 
@@ -67,7 +74,8 @@ def main():
     esm_rows = []
     n_nan = 0
     for uid in ids:
-        label = np.load(os.path.join(labels_dir, uid_to_file[uid])).astype(np.float32).squeeze()
+        label_name = label_filename_for(uid_to_file[uid], by_uid, key_of)
+        label = np.load(os.path.join(labels_dir, label_name)).astype(np.float32).squeeze()
         if label.ndim != 1:
             raise ValueError(
                 f'Expected a 1-D ESM mean-pool label for {uid_to_file[uid]}, got shape {label.shape}. '

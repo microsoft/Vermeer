@@ -39,7 +39,7 @@ sys.path.append(os.path.join(os.path.dirname(__file__), "../.."))
 
 from tokenizer.tokenizer_image.vq_model import VQ_models
 from autoregressive.models.gpt_ca import GPT_models, ESM_MODEL_DIMS, assert_esm_model_match
-from dataset.protein_vocab import ProteinVocab
+from dataset.protein_vocab import ProteinVocab, resolve_label_dir
 from autoregressive.models.generate_ca import (
     generate_with_prefix,
     decode_tokens_to_images,
@@ -1073,7 +1073,7 @@ def preprocess_true_images(val_dir, val_split, image_size, vq_ckpt, vq_model_nam
 
     # Load validation codes
     code_dir = os.path.join(val_dir, f"ca{image_size}_codes", val_split)
-    label_dir = os.path.join(val_dir, f"ca{image_size}_labels", val_split)
+    label_dir, _ = resolve_label_dir(val_dir, image_size, val_split)
 
     print(f"Loading validation data from {val_dir}...")
     codes, labels, filenames = load_validation_codes(code_dir, label_dir, aug_idx=0)
@@ -1227,7 +1227,7 @@ def evaluate(args):
 
     # Load validation data
     code_dir = os.path.join(args.val_dir, f"ca{args.image_size}_codes", args.val_split)
-    label_dir = os.path.join(args.val_dir, f"ca{args.image_size}_labels", args.val_split)
+    label_dir, _ = resolve_label_dir(args.val_dir, args.image_size, args.val_split)
 
     print(f"Loading validation data from {args.val_dir}...")
     codes, labels, filenames = load_validation_codes(code_dir, label_dir, aug_idx=0)

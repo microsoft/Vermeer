@@ -52,7 +52,12 @@ def init_distributed_mode(args):
     args.dist_backend = 'nccl'
     print('| distributed init (rank {}): {}'.format(
         args.rank, args.dist_url), flush=True)
+    # DIST_TIMEOUT_MIN raises the collective timeout (torch default: 10 min). Needed when one
+    # rank can lag the other by >10 min, e.g. a slow validation pass over variable-length labels.
+    from datetime import timedelta
+    timeout = timedelta(minutes=float(os.environ.get('DIST_TIMEOUT_MIN', 10)))
     torch.distributed.init_process_group(backend=args.dist_backend, init_method=args.dist_url,
-                                         world_size=args.world_size, rank=args.rank)
+                                         world_size=args.world_size, rank=args.rank,
+                                         timeout=timeout)
     torch.distributed.barrier()
     setup_for_distributed(args.rank == 0)

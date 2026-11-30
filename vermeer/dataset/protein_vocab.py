@@ -19,12 +19,15 @@ import numpy as np
 import torch
 
 
-def extract_uniprot_id(filename):
-    """UniProt id is the first underscore-separated token of the filename.
-
-    e.g. Q13950_HPA022040_A-431_fov_1.npy -> Q13950
-    """
-    return os.path.basename(filename).split('_')[0]
+# Label-tree layout helpers live in the stdlib-only dataset.label_layout (so the
+# agent tool layer can use them without importing torch); re-exported here so
+# `from dataset.protein_vocab import labels_by_uid_dir` keeps working.
+from dataset.label_layout import (  # noqa: F401
+    DEFAULT_LABEL_KEY, LABEL_KEY_FILE, LABEL_KEY_FNS, LABELS_BY_UID_SUFFIX,
+    extract_construct_id, extract_uniprot_id, is_by_uid_dir, label_filename_for,
+    label_key_fn, labels_by_uid_dir, per_image_labels_dir, read_label_key,
+    resolve_label_dir, write_label_key,
+)
 
 
 UNIPROT_TO_INDEX_FILE = 'uniprot_to_index.json'

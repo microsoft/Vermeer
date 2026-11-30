@@ -9,7 +9,8 @@ import os
 from pathlib import Path
 from torch.utils.data import Dataset
 
-from dataset.protein_vocab import ProteinVocab
+from dataset.protein_vocab import (ProteinVocab, extract_uniprot_id, label_key_fn,
+                                   labels_by_uid_dir, read_label_key)
 
 
 class CACodeDataset(Dataset):
@@ -29,7 +30,9 @@ class CACodeDataset(Dataset):
         vocab_size: int = 16384,
         n_channels: int = 5,
         model_type: str = 'ca',
-        protein_vocab_path: str = None
+        protein_vocab_path: str = None,
+        label_by_uid: bool = False,
+        label_key: str = 'uniprot'
     ):
         self.feature_dir = feature_dir
         self.label_dir = label_dir
@@ -37,6 +40,17 @@ class CACodeDataset(Dataset):
         self.n_channels = n_channels
         self.flip = 'flip' in self.feature_dir
         self.model_type = model_type
+        # When set, `label_dir` holds one file per protein ({key}.npy) rather
+        # than one per image, and labels are looked up by protein instead of by
+        # position. See dataset/label_layout.py.
+        self.label_by_uid = label_by_uid
+        # How a filename maps to the protein whose label it wants. Must match the
+        # key the tree was built with, which is why build_ca_code reads it off
+        # disk rather than taking it from a training flag -- see read_label_key.
+        # Kept separate from extract_uniprot_id below: the protein vocab for
+        # ca_learnable_protein_embed is built per UniProt id regardless.
+        self.label_key = label_key
+        self.label_key_fn = label_key_fn(label_key)
 
         # Learnable per-protein embedding vocab (ca_learnable_protein_embed)
         self.protein_vocab = None
@@ -50,7 +64,12 @@ class CACodeDataset(Dataset):
         
         # Check for additional augmentation directory
         aug_feature_dir = feature_dir.replace('ten_crop/', 'ten_crop_105/')
-        aug_label_dir = label_dir.replace('ten_crop/', 'ten_crop_105/')
+        if self.label_by_uid:
+            # A by-uid label is keyed by protein, not by image or crop, so the
+            # same directory serves both augmentation sets.
+            aug_label_dir = label_dir
+        else:
+            aug_label_dir = label_dir.replace('ten_crop/', 'ten_crop_105/')
         if os.path.exists(aug_feature_dir) and os.path.exists(aug_label_dir):
             self.aug_feature_dir = aug_feature_dir
             self.aug_label_dir = aug_label_dir
@@ -59,11 +78,14 @@ class CACodeDataset(Dataset):
             self.aug_label_dir = None
 
         self.feature_files = sorted(os.listdir(feature_dir))
-        self.label_files = sorted(os.listdir(label_dir))
+        # In by-uid mode there is no per-image label list to keep index-aligned
+        # with feature_files -- labels are resolved by protein key at read time.
+        self.label_files = None if self.label_by_uid else sorted(os.listdir(label_dir))
 
     def __len__(self):
-        assert len(self.feature_files) == len(self.label_files), \
-            "Number of feature files and label files should be same"
+        if self.label_files is not None:
+            assert len(self.feature_files) == len(self.label_files), \
+                "Number of feature files and label files should be same"
         return len(self.feature_files)
 
     def __getitem__(self, idx):
@@ -76,7 +98,6 @@ class CACodeDataset(Dataset):
             label_dir = self.label_dir
                    
         feature_file = self.feature_files[idx]
-        label_file = self.label_files[idx]
 
         # Load features: shape (num_aug, seq_len)
         # seq_len = n_channels * (1 + patches_per_channel + 1)
@@ -95,8 +116,23 @@ class CACodeDataset(Dataset):
         features_with_eos = np.concatenate([features, [self.eos_token_id]])
         
         # Load labels
-        labels = np.load(os.path.join(label_dir, label_file))
-        
+        if self.label_by_uid:
+            label_path = os.path.join(label_dir, f'{self.label_key_fn(feature_file)}.npy')
+        else:
+            label_path = os.path.join(label_dir, self.label_files[idx])
+        try:
+            labels = np.load(label_path)
+        except FileNotFoundError as e:
+            if self.label_by_uid:
+                raise FileNotFoundError(
+                    f"No by-uid label for protein "
+                    f"'{self.label_key_fn(feature_file)}' (image {feature_file}, "
+                    f"label key '{self.label_key}') at {label_path}. Rebuild the "
+                    f"by-uid label tree with `extract_labels.py --dedup-by-uniprot`, "
+                    f"or delete it to fall back to the per-image label directory."
+                ) from e
+            raise
+
         # ensuring model_type is valid, handled in train_ca.py args 
         if self.model_type == 'ca' or self.model_type == 'ca_binary_prefix':
             labels_tensor = torch.from_numpy(labels).long()
@@ -106,7 +142,7 @@ class CACodeDataset(Dataset):
             # Map the image's protein to an integer index. Seen (train) proteins use
             # their own learned row; unseen proteins are resolved to the nearest train
             # protein by cosine similarity using the ESM mean-pool label as the query.
-            uid = os.path.basename(feature_file).split('_')[0]
+            uid = extract_uniprot_id(feature_file)
             idx_p = self.protein_vocab.index_for(uid, esm_vec=labels)
             labels_tensor = torch.tensor(idx_p, dtype=torch.long)  # 0-dim long
         else:
@@ -120,18 +156,38 @@ class CACodeDataset(Dataset):
 
 
 def build_ca_code(args, split='train'):
-    """Build CA code dataset from extracted codes."""
+    """Build CA code dataset from extracted codes.
+
+    Labels are read from the deduplicated by-UniProt-id tree
+    (ca{size}_labels_by_uid/) when it exists, otherwise from the per-image tree
+    (ca{size}_labels/). Both hold identical arrays; the by-uid layout just stores
+    each protein's label once instead of once per image, which keeps the
+    per-residue ESM labels small enough to sit in page cache rather than being
+    re-read from NFS every step. Delete or rename the by-uid tree to force the
+    per-image path.
+    """
     feature_dir = os.path.join(args.code_path, f"ca{args.image_size}_codes", split)
-    label_dir = os.path.join(args.code_path, f"ca{args.image_size}_labels", split)
+    by_uid_root = labels_by_uid_dir(args.code_path, args.image_size)
+    by_uid_dir = os.path.join(by_uid_root, split)
+    label_by_uid = os.path.exists(by_uid_dir)
+    # The key manifest lives at the tree root, one level above the split dirs.
+    label_key = read_label_key(by_uid_root) if label_by_uid else 'uniprot'
+    label_dir = by_uid_dir if label_by_uid else \
+        os.path.join(args.code_path, f"ca{args.image_size}_labels", split)
     assert os.path.exists(feature_dir) and os.path.exists(label_dir), \
         f"Please first run extract_codes_ca.py to create {feature_dir} and {label_dir}"
-    
+    if label_by_uid:
+        print(f"[build_ca_code] {split}: using deduplicated by-uid labels at "
+              f"{label_dir} (key: {label_key})")
+
     return CACodeDataset(
         feature_dir=feature_dir,
         label_dir=label_dir,
         vocab_size=args.vocab_size,
         n_channels=args.n_channels,
         model_type=args.gpt_type,
-        protein_vocab_path=getattr(args, 'protein_vocab', None)
+        protein_vocab_path=getattr(args, 'protein_vocab', None),
+        label_by_uid=label_by_uid,
+        label_key=label_key
     )
 
