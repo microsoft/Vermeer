@@ -12,7 +12,7 @@ import os
 import numpy as np
 from pathlib import Path
 
-from dataset.label_layout import is_by_uid_dir, label_key_fn, read_label_key
+from dataset.label_layout import by_uid_root_of, is_by_uid_dir, label_key_fn, read_label_key
 # torch._inductor.config.coordinate_descent_tuning = True
 # torch._inductor.config.triton.unique_kernel_names = True
 # torch._inductor.config.fx_graph_cache = True # Experimental feature to reduce compilation times, will be on by default in future
@@ -560,7 +560,8 @@ def load_validation_codes(
     Load pre-tokenized validation codes and labels from .npy files.
     
     Accepts either label layout. A per-image tree (ca{size}_labels/{split}) is paired
-    with the codes positionally over the two sorted listings, as before. A deduplicated
+    with the codes by filename; a code file with no same-named label raises rather
+    than being paired positionally with some other image's label. A deduplicated
     by-uid tree (ca{size}_labels_by_uid/{split}, holding one label per protein) is
     instead looked up per code file by the key the tree records -- positional pairing
     would be meaningless there, since there are ~200x fewer label files than codes.
@@ -579,37 +580,40 @@ def load_validation_codes(
     """
     code_files = sorted([f for f in os.listdir(code_dir) if f.endswith('.npy')])
     by_uid = is_by_uid_dir(label_dir)
-    if by_uid:
-        key_of = label_key_fn(read_label_key(os.path.dirname(os.path.normpath(label_dir))))
-        label_files = None
-    else:
-        label_files = sorted([f for f in os.listdir(label_dir) if f.endswith('.npy')])
-    
+
     if num_samples is not None:
         code_files = code_files[:num_samples]
-        if label_files is not None:
-            label_files = label_files[:num_samples]
-    
+
+    if by_uid:
+        # The key manifest lives at the tree root, however deep the split dir is.
+        key_of = label_key_fn(read_label_key(by_uid_root_of(label_dir)))
+        label_names = [f'{key_of(f)}.npy' for f in code_files]
+    else:
+        # A per-image tree names each label after its code file.
+        label_names = code_files
+
+    # Pair by name against the full label listing (not one truncated to
+    # num_samples: the two listings need not agree on which files sort first).
+    # A code file without a label is an error. Positional pairing, which this
+    # used to fall back on, hands the image some other protein's embedding
+    # whenever the two listings differ in length or membership.
+    available = {f for f in os.listdir(label_dir) if f.endswith('.npy')}
+    missing = [(c, l) for c, l in zip(code_files, label_names) if l not in available]
+    if missing:
+        shown = ', '.join(f'{c} -> {l}' for c, l in missing[:5])
+        raise FileNotFoundError(
+            f"{len(missing)} of {len(code_files)} code files in {code_dir} have no "
+            f"label in {label_dir} ({'by-uid' if by_uid else 'per-image'} layout): "
+            f"{shown}{', ...' if len(missing) > 5 else ''}"
+        )
+    label_paths = [os.path.join(label_dir, name) for name in label_names]
+
     codes = []
     labels = []
     filenames = []
-    
-    if label_files is None:
-        label_paths = [os.path.join(label_dir, f'{key_of(f)}.npy') for f in code_files]
-    else:
-        # A per-image tree names each label after its image, so pair by name and
-        # fall back to the historical positional pairing only for a code file the
-        # label tree does not name. Positional pairing is silently wrong whenever
-        # the two listings differ in length or membership.
-        available = set(label_files)
-        label_paths = [os.path.join(label_dir,
-                                    f if f in available
-                                    else label_files[min(i, len(label_files) - 1)])
-                       for i, f in enumerate(code_files)]
 
     # Many code files share a label path -- that is the entire point of the by-uid
-    # layout (61,802 TF-isoform val images over 344 constructs), and the per-image
-    # fallback above can also repeat a path. Loading each one once and handing out
+    # layout (61,802 TF-isoform val images over 344 constructs). Loading each one once and handing out
     # the same array keeps an esm_embed_full val split in memory: 344 x ~2 MB is
     # 0.7 GB, whereas one np.load per image is ~86 GB and OOM-kills the job.
     # Callers treat these arrays as read-only (pad_and_batch_esm_embeddings and
@@ -716,7 +720,14 @@ def sample_with_prefix(
     """
     if device is None:
         device = next(model.parameters()).device
-    
+
+    if is_by_uid_dir(label_dir):
+        raise ValueError(
+            f"sample_with_prefix pairs codes and labels positionally and cannot read "
+            f"a by-uid label tree ({label_dir}). Pass the per-image tree "
+            f"(ca{{size}}_labels/{{split}}), or use load_validation_codes."
+        )
+
     # Get list of files
     code_files = sorted([f for f in os.listdir(code_dir) if f.endswith('.npy')])
     label_files = sorted([f for f in os.listdir(label_dir) if f.endswith('.npy')])

@@ -49,7 +49,10 @@ def main():
 
     codes_dir = os.path.join(args.code_path, f'ca{args.image_size}_codes', args.split)
     # Prefers the deduplicated by-uid label tree (one file per protein) when it exists.
-    labels_dir, label_key = resolve_label_dir(args.code_path, args.image_size, args.split)
+    # The vocab is built from mean-pool vectors, so a by-uid tree of per-residue
+    # labels is skipped in favour of the per-image tree.
+    labels_dir, label_key = resolve_label_dir(args.code_path, args.image_size, args.split,
+                                              expected_type='esm_embed_mean_pool')
     by_uid = is_by_uid_dir(labels_dir)
     key_of = label_key_fn(label_key)
     assert os.path.isdir(codes_dir), f'Missing codes dir: {codes_dir}'

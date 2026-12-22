@@ -93,7 +93,87 @@ def label_key_fn(name):
         ) from None
 
 
-def resolve_label_dir(code_root, image_size, split):
+# Which label type each conditioning mode consumes, and the array rank of each
+# label type. Used to refuse a by-uid tree that holds the wrong kind of label for
+# the model being trained or evaluated: a code root has a single by-uid tree, so
+# without this check a mean-pool run on a root whose by-uid tree was built from
+# esm_embed_full labels would silently pick up the per-residue arrays.
+MODEL_LABEL_TYPES = {
+    'ca_esm_embed_full': 'esm_embed_full',
+    'ca_esm_embed_mean_pool': 'esm_embed_mean_pool',
+    'ca_learnable_protein_embed': 'esm_embed_mean_pool',
+}
+LABEL_TYPE_NDIM = {
+    'esm_embed_full': 2,
+    'esm_embed_mean_pool': 1,
+    'localization_onehot': 1,
+}
+
+
+def expected_label_type(model_type):
+    """Label type a conditioning mode reads, or None when it is unconstrained."""
+    return MODEL_LABEL_TYPES.get(model_type)
+
+
+def _first_label_file(label_dir):
+    """Path of one real label file in ``label_dir`` (None when there is none)."""
+    try:
+        with os.scandir(label_dir) as it:
+            for entry in it:
+                if entry.name.endswith('.npy') and not entry.name.startswith('.'):
+                    return entry.path
+    except OSError:
+        pass
+    return None
+
+
+def infer_label_type(label_dir):
+    """Best-effort label type of the arrays in ``label_dir``, from one file's shape.
+
+    2-D arrays are per-residue ``esm_embed_full`` labels; 1-D arrays of embedding
+    width are ``esm_embed_mean_pool``. Anything else (e.g. the 31-wide
+    localization one-hot, or the ``[-1]`` unconditional placeholder) returns None.
+    numpy is imported lazily so this module stays importable without it.
+    """
+    path = _first_label_file(label_dir)
+    if path is None:
+        return None
+    import numpy as np
+    arr = np.load(path, mmap_mode='r')
+    if arr.ndim == 2:
+        return 'esm_embed_full'
+    if arr.ndim == 1 and arr.shape[0] >= 256:
+        return 'esm_embed_mean_pool'
+    return None
+
+
+def by_uid_label_mismatch(by_uid_root, split_dir, expected_type):
+    """Why the by-uid tree cannot serve ``expected_type`` labels, or None if it can.
+
+    Uses the label type recorded in the tree's manifest when there is one. Trees
+    written before the manifest recorded it are checked by the rank of one array
+    instead, which still separates per-residue from mean-pool labels.
+    """
+    if expected_type is None:
+        return None
+    recorded = read_label_manifest(by_uid_root).get('label_type')
+    if recorded is not None:
+        if recorded != expected_type:
+            return f"it holds '{recorded}' labels but '{expected_type}' is required"
+        return None
+    want_ndim = LABEL_TYPE_NDIM.get(expected_type)
+    path = _first_label_file(split_dir)
+    if want_ndim is None or path is None:
+        return None
+    import numpy as np
+    ndim = np.load(path, mmap_mode='r').ndim
+    if ndim != want_ndim:
+        return (f"its arrays are {ndim}-D but '{expected_type}' labels are "
+                f"{want_ndim}-D (the tree records no label type)")
+    return None
+
+
+def resolve_label_dir(code_root, image_size, split, expected_type=None):
     """Label directory for one split of a code tree, and the key it is read with.
 
     Prefers the deduplicated by-uid tree (``ca{size}_labels_by_uid/{split}``) when it
@@ -103,19 +183,53 @@ def resolve_label_dir(code_root, image_size, split):
     form -- the per-residue esm_embed_full labels, which are far smaller that way --
     is readable by them at all.
 
+    ``expected_type`` is the label type the caller needs (see ``expected_label_type``).
+    When given, a by-uid tree holding a different label type is not used: the
+    per-image tree is returned instead if it exists, otherwise this raises, because
+    serving the wrong kind of label is never what the caller wants.
+
     Returns (label_dir, label_key). The key is 'uniprot' for a per-image tree, where
     lookups are by filename and the key is unused.
     """
     by_uid_root = labels_by_uid_dir(code_root, image_size)
     by_uid_split = os.path.join(by_uid_root, split)
+    per_image_split = os.path.join(per_image_labels_dir(code_root, image_size), split)
     if os.path.isdir(by_uid_split):
-        return by_uid_split, read_label_key(by_uid_root)
-    return os.path.join(per_image_labels_dir(code_root, image_size), split), DEFAULT_LABEL_KEY
+        mismatch = by_uid_label_mismatch(by_uid_root, by_uid_split, expected_type)
+        if mismatch is None:
+            return by_uid_split, read_label_key(by_uid_root)
+        if not os.path.isdir(per_image_split):
+            raise ValueError(
+                f"By-uid label tree {by_uid_split} cannot be used: {mismatch}, and "
+                f"there is no per-image tree at {per_image_split} to fall back to."
+            )
+        print(f"[resolve_label_dir] {split}: ignoring by-uid label tree "
+              f"{by_uid_split} ({mismatch}); using per-image labels at {per_image_split}")
+    return per_image_split, DEFAULT_LABEL_KEY
+
+
+def by_uid_root_of(label_dir):
+    """Root of the by-uid tree that ``label_dir`` lies in, or None.
+
+    Walks up from ``label_dir`` to the nearest path component naming a by-uid tree,
+    so a nested split (``ca256_labels_by_uid/val1/subset``) resolves to the same
+    root -- where the key manifest lives -- as a flat one.
+    """
+    path = os.path.normpath(label_dir)
+    while True:
+        parent, name = os.path.split(path)
+        if LABELS_BY_UID_SUFFIX in name:
+            return path
+        if not name or parent == path:
+            return None
+        path = parent
 
 
 def is_by_uid_dir(label_dir):
-    """Whether a label directory path points into a by-uid tree."""
-    return LABELS_BY_UID_SUFFIX in os.path.basename(os.path.dirname(os.path.normpath(label_dir)))
+    """Whether a label directory path points into a by-uid tree (at any depth)."""
+    root = by_uid_root_of(label_dir)
+    # The tree root itself is not a label directory; only paths below it are.
+    return root is not None and os.path.normpath(label_dir) != root
 
 
 def label_filename_for(code_filename, by_uid, key_fn=extract_uniprot_id):
@@ -146,11 +260,75 @@ def pair_label_files(code_names, label_names, by_uid, key_fn=extract_uniprot_id)
     return pairs
 
 
-def write_label_key(by_uid_dir, name):
-    """Record which key a by-uid label tree was built with."""
+def _write_manifest(by_uid_dir, manifest):
+    """Write the manifest atomically, so a reader never sees a partial file."""
     os.makedirs(by_uid_dir, exist_ok=True)
-    with open(os.path.join(by_uid_dir, LABEL_KEY_FILE), 'w') as f:
-        json.dump({'label_key': name}, f)
+    path = os.path.join(by_uid_dir, LABEL_KEY_FILE)
+    tmp = f'{path}.tmp.{os.getpid()}'
+    with open(tmp, 'w') as f:
+        json.dump(manifest, f)
+    os.replace(tmp, path)
+
+
+def write_label_key(by_uid_dir, name, label_type=None, label_file=None):
+    """Record which key a by-uid label tree was built with.
+
+    ``label_type`` (e.g. 'esm_embed_full') and ``label_file`` (the HDF5 the labels
+    came from) are recorded too when known. Readers use the label type to refuse a
+    tree holding the wrong kind of label; the label file is provenance only, so a
+    tree built from a different ESM model can be told apart by inspection.
+    """
+    manifest = {'label_key': name}
+    if label_type is not None:
+        manifest['label_type'] = label_type
+    if label_file is not None:
+        manifest['label_file'] = os.path.abspath(label_file)
+    _write_manifest(by_uid_dir, manifest)
+
+
+def init_by_uid_tree(by_uid_dir, name, label_type=None, label_file=None):
+    """Claim a by-uid tree for writing: check it is compatible, then write the manifest.
+
+    Called before the first label is written, so an interrupted build still leaves
+    a tree that reads back with the key that wrote it. Refuses to write into a
+    tree that already holds labels built with a different key or label type --
+    mixing them would leave stale files that a reader cannot tell from fresh ones.
+    Delete the tree to rebuild it differently.
+    """
+    populated = False
+    if os.path.isdir(by_uid_dir):
+        with os.scandir(by_uid_dir) as it:
+            populated = any(entry.name != LABEL_KEY_FILE and
+                            not entry.name.startswith(LABEL_KEY_FILE + '.tmp.')
+                            for entry in it)
+    if populated:
+        existing = read_label_manifest(by_uid_dir)
+        existing_key = existing.get('label_key', DEFAULT_LABEL_KEY)
+        if existing_key != name:
+            raise ValueError(
+                f"By-uid label tree {by_uid_dir} was built with label key "
+                f"'{existing_key}', not '{name}'. Delete it before rebuilding "
+                f"with a different key."
+            )
+        existing_type = existing.get('label_type')
+        if (existing_type is not None and label_type is not None
+                and existing_type != label_type):
+            raise ValueError(
+                f"By-uid label tree {by_uid_dir} holds '{existing_type}' labels, "
+                f"not '{label_type}'. Delete it before rebuilding with a "
+                f"different label type."
+            )
+    write_label_key(by_uid_dir, name, label_type=label_type, label_file=label_file)
+
+
+def read_label_manifest(by_uid_dir):
+    """The manifest dict of a by-uid label tree ({} when it has none)."""
+    path = os.path.join(by_uid_dir, LABEL_KEY_FILE)
+    if not os.path.exists(path):
+        return {}
+    with open(path) as f:
+        manifest = json.load(f)
+    return manifest if isinstance(manifest, dict) else {}
 
 
 def read_label_key(by_uid_dir):
@@ -162,8 +340,4 @@ def read_label_key(by_uid_dir):
     wrote the tree and the key that reads it does not raise, it silently serves
     the wrong protein's embedding.
     """
-    path = os.path.join(by_uid_dir, LABEL_KEY_FILE)
-    if not os.path.exists(path):
-        return DEFAULT_LABEL_KEY
-    with open(path) as f:
-        return json.load(f).get('label_key', DEFAULT_LABEL_KEY)
+    return read_label_manifest(by_uid_dir).get('label_key', DEFAULT_LABEL_KEY)

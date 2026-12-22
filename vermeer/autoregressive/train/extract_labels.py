@@ -41,13 +41,72 @@ Usage:
 """
 import numpy as np
 import argparse
+import hashlib
+import os
 import shutil
 from pathlib import Path
 import h5py
 from tqdm import tqdm
 
-from dataset.label_layout import (label_key_fn,
-                                   labels_by_uid_dir, write_label_key)
+from dataset.label_layout import (infer_label_type, init_by_uid_tree, label_key_fn,
+                                   labels_by_uid_dir)
+
+
+# Label types small enough that a duplicate can be compared in full against the
+# first label written for its protein. Per-residue esm_embed_full arrays are
+# megabytes each, so their duplicates are compared by shape only (from HDF5
+# metadata, no data read) -- which still catches two different sequences landing
+# on one key unless they happen to share a length.
+_SMALL_LABEL_TYPES = ('esm_embed_mean_pool', 'localization_onehot')
+
+_FINGERPRINT_BYTES = 64 * 1024
+
+
+def _tmp_path(path):
+    """Hidden sibling temp path; dot-prefixed so no reader mistakes it for a label."""
+    path = Path(path)
+    return path.with_name(f'.{path.stem}.tmp.{os.getpid()}.npy')
+
+
+def _atomic_save(path, array):
+    """np.save via a temp file + rename, so a killed job never leaves a truncated label."""
+    tmp = _tmp_path(path)
+    np.save(tmp, array)
+    os.replace(tmp, path)
+
+
+def _atomic_copy(src, dst):
+    tmp = _tmp_path(dst)
+    shutil.copyfile(src, tmp)
+    os.replace(tmp, dst)
+
+
+def _fingerprint(path):
+    """(size, digest of the first 64 KiB) of a label file.
+
+    Covers a mean-pool or one-hot label entirely. For a per-residue label it
+    covers the npy header (hence the shape) and the first residues, which differ
+    between any two distinct sequences' embeddings -- without reading the whole
+    ~230 GB per-image tree back off NFS.
+    """
+    with open(path, 'rb') as f:
+        head = f.read(_FINGERPRINT_BYTES)
+    return os.path.getsize(path), hashlib.sha1(head).hexdigest()
+
+
+def _squeezed_shape(shape):
+    return tuple(d for d in shape if d != 1)
+
+
+def _not_identical(key_name, key, first, other, what):
+    return ValueError(
+        f"Labels for {key_name} key '{key}' are not identical across its images: "
+        f"{other} differs from {first} ({what}). Deduplicating would silently give "
+        f"one of them the other's label. Either these labels are not per-protein, "
+        f"or --label-key {key_name} does not identify the protein for this dataset "
+        f"(e.g. the TF isoform screen needs --label-key construct). Pass "
+        f"--skip-identity-check only if the difference is known to be harmless."
+    )
 
 
 def dedup_from_label_dir(args):
@@ -58,6 +117,10 @@ def dedup_from_label_dir(args):
     a straight file copy of the first image seen per (split, uid). shutil.copyfile
     rather than np.load/np.save: it preserves the bytes exactly and avoids
     decoding ~2 MB arrays just to re-encode them.
+
+    That identity is checked, not assumed: every skipped duplicate is compared
+    with the file that was copied for its key by size and leading bytes (see
+    _fingerprint), and a mismatch aborts unless --skip-identity-check is given.
     """
     src_dir = Path(args.code_path) / f'ca{args.image_size}_labels'
     dst_dir = Path(labels_by_uid_dir(args.code_path, args.image_size))
@@ -70,21 +133,36 @@ def dedup_from_label_dir(args):
         raise ValueError(f"No .npy files found in {src_dir}")
     print(f"Found {len(label_files)} label files in {src_dir}")
 
-    written = set()
+    # Claim the tree and record its key before the first copy, so an interrupted
+    # run still reads back with the right key. --label-type is optional here; when
+    # it is not given the type is inferred from one array's shape.
+    label_type = getattr(args, 'label_type', None) or infer_label_type(label_files[0].parent)
+    init_by_uid_tree(dst_dir, args.label_key, label_type=label_type)
+    verify = not getattr(args, 'skip_identity_check', False)
+
+    # (split, key) -> (first source file, its fingerprint)
+    written = {}
     copied = deduped = 0
     for label_file in tqdm(label_files, desc="Deduplicating labels"):
         rel_path = label_file.relative_to(src_dir)
         key = (rel_path.parent, key_of(rel_path.name))
         if key in written:
+            if verify:
+                first_file, first_print = written[key]
+                if first_print is None:
+                    first_print = _fingerprint(first_file)
+                    written[key] = (first_file, first_print)
+                if _fingerprint(label_file) != first_print:
+                    raise _not_identical(args.label_key, key[1], first_file, label_file,
+                                         "file size or leading bytes")
             deduped += 1
             continue
         save_path = dst_dir / rel_path.parent / f'{key[1]}.npy'
         save_path.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(label_file, save_path)
-        written.add(key)
+        _atomic_copy(label_file, save_path)
+        written[key] = (label_file, None)
         copied += 1
 
-    write_label_key(dst_dir, args.label_key)
     print(f"Done. Wrote {copied} labels to {dst_dir} (key: {args.label_key})")
     print(f"Deduplicated {deduped} duplicate labels "
           f"({len(label_files)} images -> {copied} unique proteins)")
@@ -125,13 +203,22 @@ def main(args):
                 f"Available groups: {available}"
             )
 
+    if args.dedup_by_uniprot:
+        # Claim the tree and record its key before the first label is written, so
+        # an interrupted run still reads back with the right key.
+        init_by_uid_tree(labels_dir, args.label_key, label_type=args.label_type,
+                         label_file=args.label_file)
+    verify = not getattr(args, 'skip_identity_check', False)
+
     # Open HDF5 once and iterate over code files
     skipped = 0
     saved = 0
     deduped = 0
-    # (split_dir, uid) pairs already written. Dedup is per split so the on-disk
-    # tree keeps its split/ structure and each split stays self-contained.
-    written = set()
+    # (split_dir, uid) -> (HDF5 key the label was written from, its squeezed
+    # shape, the array itself for the small label types). Dedup is per split so
+    # the on-disk tree keeps its split/ structure and each split stays
+    # self-contained.
+    written = {}
     fallback_used = 0
     with h5py.File(args.label_file, 'r') as h5f:
         group = h5f[args.label_type]
@@ -167,9 +254,21 @@ def main(args):
                 # write the first one seen and skip its duplicates. The key is
                 # added only after a successful write, so if the first image of a
                 # protein is missing from the HDF5 the next one still gets tried.
+                # "Byte-identical" is checked rather than assumed: a duplicate
+                # with its own HDF5 entry must match the label already written.
                 uid = key_of(filename)
                 key = (rel_path.parent, uid)
                 if key in written:
+                    if verify and filename in group:
+                        first_name, first_shape, first_array = written[key]
+                        if _squeezed_shape(group[filename].shape) != first_shape:
+                            raise _not_identical(args.label_key, uid, first_name,
+                                                 filename, "shape")
+                        if first_array is not None and not np.array_equal(
+                                np.array(group[filename], dtype=np.float32).squeeze(),
+                                first_array, equal_nan=True):
+                            raise _not_identical(args.label_key, uid, first_name,
+                                                 filename, "values")
                     deduped += 1
                     continue
                 out_rel_path = rel_path.parent / f'{uid}.npy'
@@ -205,13 +304,12 @@ def main(args):
             # Save to labels dir (parallel structure to codes dir)
             save_path = labels_dir / out_rel_path
             save_path.parent.mkdir(parents=True, exist_ok=True)
-            np.save(save_path, label)
+            _atomic_save(save_path, label)
             if args.dedup_by_uniprot:
-                written.add(key)
+                written[key] = (lookup_key, label.shape,
+                                label if args.label_type in _SMALL_LABEL_TYPES else None)
             saved += 1
 
-    if args.dedup_by_uniprot:
-        write_label_key(labels_dir, args.label_key)
     print(f"Done. Saved {saved} labels to {labels_dir}")
     if fallback_used > 0:
         print(f"Resolved {fallback_used} files by {args.label_key} fallback "
@@ -265,5 +363,12 @@ if __name__ == "__main__":
                              "esm_embed_full train labels ~6.4x (229 GB -> 36 GB) so "
                              "they fit in page cache instead of being re-read from NFS "
                              "every training step.")
+    parser.add_argument("--skip-identity-check", action='store_true',
+                        help="With --dedup-by-uniprot: do not check that the labels "
+                             "collapsed onto one key are identical. By default a "
+                             "duplicate is compared with the first label written for "
+                             "its key (file size + leading bytes for --source labels; "
+                             "shape, and values for the small label types, for "
+                             "--source h5) and a mismatch aborts the run.")
     args = parser.parse_args()
     main(args)

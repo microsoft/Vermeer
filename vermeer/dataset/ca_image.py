@@ -9,8 +9,9 @@ import os
 from pathlib import Path
 from torch.utils.data import Dataset
 
-from dataset.protein_vocab import (ProteinVocab, extract_uniprot_id, label_key_fn,
-                                   labels_by_uid_dir, read_label_key)
+from dataset.protein_vocab import (ProteinVocab, expected_label_type, extract_uniprot_id,
+                                   is_by_uid_dir, label_key_fn, labels_by_uid_dir,
+                                   read_label_manifest, resolve_label_dir)
 
 
 class CACodeDataset(Dataset):
@@ -81,6 +82,23 @@ class CACodeDataset(Dataset):
         # In by-uid mode there is no per-image label list to keep index-aligned
         # with feature_files -- labels are resolved by protein key at read time.
         self.label_files = None if self.label_by_uid else sorted(os.listdir(label_dir))
+
+        if self.label_by_uid:
+            # Nothing index-aligned to assert on in __len__, so check up front that
+            # every image's protein has a label. One listdir here is far cheaper
+            # than a FileNotFoundError from a DataLoader worker hours into a run.
+            available = set(os.listdir(label_dir))
+            missing = sorted({key for key in map(self.label_key_fn, self.feature_files)
+                              if f'{key}.npy' not in available})
+            if missing:
+                shown = ', '.join(missing[:5]) + (', ...' if len(missing) > 5 else '')
+                raise FileNotFoundError(
+                    f"By-uid label tree {label_dir} (label key '{self.label_key}') has "
+                    f"no label for {len(missing)} protein(s) with images in "
+                    f"{feature_dir}: {shown}. Rebuild the by-uid label tree with "
+                    f"`extract_labels.py --dedup-by-uniprot`, or delete it to fall "
+                    f"back to the per-image label directory."
+                )
 
     def __len__(self):
         if self.label_files is not None:
@@ -164,21 +182,28 @@ def build_ca_code(args, split='train'):
     each protein's label once instead of once per image, which keeps the
     per-residue ESM labels small enough to sit in page cache rather than being
     re-read from NFS every step. Delete or rename the by-uid tree to force the
-    per-image path.
+    per-image path. Nothing ties the by-uid tree to the ESM model that produced
+    it beyond the `label_file` its manifest records (printed below), so rebuild
+    it whenever the per-image labels are regenerated.
     """
     feature_dir = os.path.join(args.code_path, f"ca{args.image_size}_codes", split)
-    by_uid_root = labels_by_uid_dir(args.code_path, args.image_size)
-    by_uid_dir = os.path.join(by_uid_root, split)
-    label_by_uid = os.path.exists(by_uid_dir)
-    # The key manifest lives at the tree root, one level above the split dirs.
-    label_key = read_label_key(by_uid_root) if label_by_uid else 'uniprot'
-    label_dir = by_uid_dir if label_by_uid else \
-        os.path.join(args.code_path, f"ca{args.image_size}_labels", split)
+    # Same precedence as the eval scripts. A by-uid tree holding a different label
+    # type than this conditioning mode reads (e.g. esm_embed_full labels under a
+    # mean-pool model) is skipped in favour of the per-image tree, or raises when
+    # there is none.
+    label_dir, label_key = resolve_label_dir(
+        args.code_path, args.image_size, split,
+        expected_type=expected_label_type(args.gpt_type))
+    label_by_uid = is_by_uid_dir(label_dir)
     assert os.path.exists(feature_dir) and os.path.exists(label_dir), \
         f"Please first run extract_codes_ca.py to create {feature_dir} and {label_dir}"
     if label_by_uid:
+        # The manifest lives at the tree root, one level above the split dirs.
+        manifest = read_label_manifest(labels_by_uid_dir(args.code_path, args.image_size))
         print(f"[build_ca_code] {split}: using deduplicated by-uid labels at "
-              f"{label_dir} (key: {label_key})")
+              f"{label_dir} (key: {label_key}, "
+              f"label type: {manifest.get('label_type', 'unrecorded')}, "
+              f"built from: {manifest.get('label_file', 'unrecorded')})")
 
     return CACodeDataset(
         feature_dir=feature_dir,

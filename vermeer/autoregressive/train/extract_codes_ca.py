@@ -40,7 +40,7 @@ import h5py
 
 from utils.distributed import init_distributed_mode
 from dataset.augmentation import center_crop_arr
-from dataset.label_layout import label_key_fn, labels_by_uid_dir, write_label_key
+from dataset.label_layout import init_by_uid_tree, label_key_fn, labels_by_uid_dir
 from tokenizer.tokenizer_image.vq_model import VQ_models
 
 from tqdm import tqdm
@@ -241,7 +241,11 @@ def main(args):
         os.makedirs(args.code_path, exist_ok=True)
         os.makedirs(os.path.join(args.code_path, f'ca{args.image_size}_codes'), exist_ok=True)
         if args.dedup_labels:
-            write_label_key(labels_by_uid_dir(args.code_path, args.image_size), args.label_key)
+            # Refuses a tree already built with a different key or label type, and
+            # records the key before any label is written.
+            init_by_uid_tree(labels_by_uid_dir(args.code_path, args.image_size), args.label_key,
+                             label_type=args.label_type if args.label_file is not None else None,
+                             label_file=args.label_file)
         else:
             os.makedirs(os.path.join(args.code_path, f'ca{args.image_size}_labels'), exist_ok=True)
 
@@ -284,9 +288,38 @@ def main(args):
     )
 
     key_of = label_key_fn(args.label_key)
-    # (split, key) pairs whose by-uid label this rank has already written.
-    written_label_keys = set()
+    # (split, key) -> (image the by-uid label was written from, its shape, and the
+    # array itself for the small label types), for labels this rank has written.
+    written_label_keys = {}
     save_tag = f'{rank}_{os.getpid()}'
+    # Label types small enough to compare a duplicate against in full; per-residue
+    # esm_embed_full duplicates are compared by shape only (HDF5 metadata, no read).
+    small_label_types = ('esm_embed_mean_pool', 'localization_onehot')
+
+    # Opened on first use, i.e. after the DataLoader workers have forked, and kept
+    # open for the run instead of being reopened for every image.
+    label_h5 = {}
+
+    def label_group():
+        if 'group' not in label_h5:
+            h5f = h5py.File(args.label_file, 'r')
+            if args.label_type is None or args.label_type not in h5f:
+                raise ValueError(f"Label type {args.label_type} not found in {args.label_file}")
+            if args.label_type not in ('localization_onehot', 'esm_embed_full',
+                                       'esm_embed_mean_pool'):
+                raise ValueError(f"Label type {args.label_type} not supported")
+            label_h5['file'] = h5f
+            label_h5['group'] = h5f[args.label_type]
+        return label_h5['group']
+
+    def load_label(filename):
+        if args.label_file is None:
+            return np.array([-1])  # Save -1 as label for unconditional case
+        # localization_onehot: (31,); esm_embed_full: (L+2, 1152); esm_embed_mean_pool: (1152,)
+        label = np.array(label_group()[filename], dtype=np.float32).squeeze()
+        if args.label_type != 'localization_onehot' and np.isnan(label).sum() > 0:
+            print(f"Warning: NaN detected in {args.label_type} label for {filename}")
+        return label
 
     total = 0
     for channel_images_batch, file_idxs, rel_paths in tqdm(loader):
@@ -361,43 +394,48 @@ def main(args):
             token_sequence  # Shape: (num_aug, total_tokens)
         )
         
-        if args.label_file is not None:
-            if args.label_type is not None and args.label_type in h5py.File(args.label_file, 'r'):
-                if args.label_type == 'localization_onehot':
-                    label_one_hot = h5py.File(args.label_file, 'r')[args.label_type][filename]
-                    label = np.array(label_one_hot, dtype=np.float32).squeeze() # shape (1, 31) 
-                elif args.label_type == 'esm_embed_full':
-                    esm_embed = h5py.File(args.label_file, 'r')[args.label_type][filename]
-                    label = np.array(esm_embed, dtype=np.float32).squeeze() # shape (1, L+2, 1152) 
-                    if np.isnan(label).sum() > 0:
-                        print(f"Warning: NaN detected in esm_embed_full label for {filename}")
-                elif args.label_type == 'esm_embed_mean_pool':
-                    esm_embed = h5py.File(args.label_file, 'r')[args.label_type][filename]
-                    label = np.array(esm_embed, dtype=np.float32).squeeze() # shape (1152,) 
-                    if np.isnan(label).sum() > 0:
-                        print(f"Warning: NaN detected in esm_embed_mean_pool label for {filename}")
-                else:
-                    raise ValueError(f"Label type {args.label_type} not supported")
-            else:
-                raise ValueError(f"Label type {args.label_type} not found in {args.label_file}")
-        else: # Save -1 as label for unconditional case
-            label = np.array([-1])
         if args.dedup_labels:
-            # Store each protein's label once rather than once per image.
-            # Duplicates are skipped entirely. Two DDP ranks can still both hold
-            # the first image of a protein, so write to a rank-unique temp file and
-            # rename: the arrays are identical, so whichever rename lands last wins
-            # harmlessly, whereas two np.save calls on one path could interleave.
+            # Store each protein's label once rather than once per image. A
+            # duplicate is not read from the HDF5 at all, beyond the check below.
+            # Two DDP ranks can still both hold the first image of a protein, so
+            # write to a rank-unique temp file and rename: the arrays are
+            # identical, so whichever rename lands last wins harmlessly, whereas
+            # two np.save calls on one path could interleave.
             label_key = (split, key_of(filename))
-            if label_key not in written_label_keys:
-                written_label_keys.add(label_key)
+            first = written_label_keys.get(label_key)
+            if first is None:
+                label = load_label(filename)
                 save_path_label = (Path(labels_by_uid_dir(args.code_path, args.image_size))
                                    / split / f'{label_key[1]}.npy')
                 save_path_label.parent.mkdir(parents=True, exist_ok=True)
                 tmp = save_path_label.with_name(f'.{save_path_label.stem}.tmp.{save_tag}.npy')
                 np.save(tmp, label)
                 os.replace(tmp, save_path_label)
+                written_label_keys[label_key] = (
+                    filename, label.shape,
+                    label if args.label_type in small_label_types else None)
+            elif args.label_file is not None and not args.skip_identity_check:
+                # Deduplicating assumes every image of a key carries the same
+                # label. Check it instead: shape for all types (metadata only),
+                # values too for the small ones.
+                first_name, first_shape, first_array = first
+                dset = label_group()[filename]
+                same = tuple(d for d in dset.shape if d != 1) == first_shape
+                if same and first_array is not None:
+                    same = np.array_equal(np.array(dset, dtype=np.float32).squeeze(),
+                                          first_array, equal_nan=True)
+                if not same:
+                    raise ValueError(
+                        f"Labels for {args.label_key} key '{label_key[1]}' are not "
+                        f"identical across its images: {filename} differs from "
+                        f"{first_name}. Deduplicating would silently give one of them "
+                        f"the other's label. Either these labels are not per-protein, "
+                        f"or --label-key {args.label_key} does not identify the protein "
+                        f"for this dataset (the TF isoform screen needs --label-key "
+                        f"construct). Pass --skip-identity-check only if the "
+                        f"difference is known to be harmless.")
         else:
+            label = load_label(filename)
             save_path_label = Path(args.code_path) / f'ca{args.image_size}_labels' / new_rel_path
             # Ensure .npy extension
             save_path_label = save_path_label.with_suffix('.npy')
@@ -461,6 +499,11 @@ if __name__ == "__main__":
                          "'construct' strips a trailing _cell_<n> and is required for the TF "
                          "isoform screen, where one gene has many isoforms with distinct "
                          "embeddings. Recorded in the tree so training reads it back.")
+    parser.add_argument("--skip-identity-check", action='store_true',
+                    help="With --dedup-labels: do not check that the labels collapsed onto "
+                         "one key are identical. By default each duplicate is compared with "
+                         "the label written for its key (shape, plus values for mean-pool / "
+                         "one-hot labels) and a mismatch aborts the run.")
     args = parser.parse_args()
     main(args)
 

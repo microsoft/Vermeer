@@ -24,9 +24,10 @@ import torch
 # `from dataset.protein_vocab import labels_by_uid_dir` keeps working.
 from dataset.label_layout import (  # noqa: F401
     DEFAULT_LABEL_KEY, LABEL_KEY_FILE, LABEL_KEY_FNS, LABELS_BY_UID_SUFFIX,
-    extract_construct_id, extract_uniprot_id, is_by_uid_dir, label_filename_for,
+    by_uid_root_of, expected_label_type, extract_construct_id, extract_uniprot_id,
+    infer_label_type, init_by_uid_tree, is_by_uid_dir, label_filename_for,
     label_key_fn, labels_by_uid_dir, per_image_labels_dir, read_label_key,
-    resolve_label_dir, write_label_key,
+    read_label_manifest, resolve_label_dir, write_label_key,
 )
 
 
