@@ -4,7 +4,7 @@ Autoregressive generative modeling of microscopy predicts protein localization.
 
 Vermeer extends autoregressive generative modeling of natural images to multi-channel microscopy images. We train Vermeer on the Human Protein Atlas, using protein language model features of protein sequence as conditioning information.
 
-Given the first three reference channels and a protein's ESM-C embedding, the model generates the corresponding fluorescent protein channel. `tutorial.ipynb` demonstrates this virtual staining task. To run this notebook, first download example the model checkpoints below (specifically the tokenizer and vermeer-L). The provided yaml file `vermeer.yaml` can be used to create a conda/mamba environment to run this notebook.
+Given the first three reference channels and a protein's ESM-C embedding, the model generates the corresponding fluorescent protein channel. `tutorial.ipynb` demonstrates this virtual staining task. To run this notebook, first download example the model checkpoints below (specifically the tokenizer and vermeer-L-AP). The provided yaml file `vermeer.yaml` can be used to create a conda/mamba environment to run this notebook. `tutorial.ipynb` outputs a generated virtual stain and attention profile using the data in `example_data/`. Estimated run time with a GPU is 2 minutes (tested on an A100-40GB)
 
 ![Unseen protein generation with attention](assets/unseen_protein_generation_w_attention.gif)
 
@@ -43,11 +43,27 @@ mamba env create -f vermeer.yaml
 mamba activate vermeer
 ```
 
-Finally, from the repository root, install Vermeer as an editable package:
+Finally, from the repository root, install Vermeer as an editable package (estimated install time is \< 5 minutes):
 
 ```bash
 pip install -e .
 ```
+
+### Tested environment
+
+`vermeer.yaml` lists the full dependencies; software was tested on the following environment
+
+| Component | Version |
+| --- | --- |
+| OS | Rocky Linux 8.10 (x86_64) |
+| Python | 3.12 |
+| PyTorch | 2.10.0 |
+| CUDA | 12.8 |
+| cuDNN | 9.10.2 |
+
+Other key packages: numpy 2.5.1, `esm` 3.2.3, `transformers` 4.48.1, `accelerate` 1.14.0, `mcp` 2.1.0, `torchmetrics` 1.9.0, `torch-fidelity` 0.3.0, `scikit-image` 0.26.0.
+
+A GPU driver that supports CUDA 12.8 or newer is required to run on GPU.
 
 ## Training/Fine-tuning Vermeer
 
